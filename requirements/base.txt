@@ -1,0 +1,16 @@
+pydantic~=2.7        
+pyyaml~=6.0           
+opencv-python-headless~=4.10
+ultralytics~=8.2     
+
+numpy~=1.26           
+pandas~=2.2           
+scipy~=1.13          
+scikit-learn~=1.5      
+scikit-image~=0.23   
+tensorflow~=2.16      
+joblib~=1.4           
+pyserial~=3.5         
+customtkinter~=5.2    
+Pillow~=10.3         
+python-json-logger~=2.0  

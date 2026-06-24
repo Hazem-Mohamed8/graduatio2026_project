@@ -1,0 +1,197 @@
+# ============================================================
+#  IVF Sperm Selection System — Default Configuration
+#  Platform : NVIDIA Jetson Orin Nano / JetPack 6.x
+#  Python   : 3.10
+#
+#  OPERATOR GUIDE:
+#    - For laptop development : set camera.backend = "opencv"
+#    - For Jetson production  : set camera.backend = "gstreamer"
+#    - Calibration values (mm_per_pixel_*) MUST be measured
+#      per microscope objective before clinical use.
+#    - Do NOT edit values under  # [VALIDATED] comments without
+#      re-running the AI validation notebook.
+#
+#  All values are validated against schema.py on boot.
+#  Invalid values cause an immediate startup failure with a
+#  clear error message — not a silent incorrect result.
+# ============================================================
+
+# ─────────────────────────────────────────────
+# CAMERA
+# ─────────────────────────────────────────────
+camera:
+  backend: "opencv" # "opencv" | "gstreamer"
+  source: "file" # "csi" | "usb" | "rtsp" | "file"
+
+  # Resolution & timing
+  width: 1280 # px
+  height: 720 # px
+  fps: 30 # frames/s
+
+  # GStreamer / CSI (ignored when backend=opencv)
+  sensor_id: 0 # CSI port index (0 or 1 on Orin Nano)
+  flip_method: 0 # 0=none, 2=rotate-180 (common for upright microscopes)
+
+  # Source routing (set the one that matches your 'source' above)
+  file_path: "13.mp4" # used when source=file
+  rtsp_url: "" # used when source=rtsp  e.g. rtsp://192.168.1.10/stream
+  usb_index: 0 # used when source=usb   (V4L2 device index)
+
+  buffer_size: 2 # GStreamer appsink queue depth
+
+# ─────────────────────────────────────────────
+# DETECTION  [VALIDATED — do not change defaults]
+# ─────────────────────────────────────────────
+detection:
+  model_path: "models/detection_best.pt"
+  conf_threshold: 0.6 # [VALIDATED] minimum detection confidence
+  imgsz: 256 # [VALIDATED] inference resolution (px)
+  tracker: "bytetrack.yaml"
+  vid_stride: 2 # [VALIDATED] process every 2nd frame
+  persist: true # maintain track IDs across frames
+  roi_margin_px: 60 # dead-zone border width (px)
+
+# ─────────────────────────────────────────────
+# SEGMENTATION  [VALIDATED]
+# ─────────────────────────────────────────────
+segmentation:
+  model_path: "models/segmentation_best.pt"
+  imgsz: 640 # [VALIDATED]
+  seg_every: 3 # [VALIDATED] segment every 3rd tracked frame
+  min_area_px: 30 # [VALIDATED] reject tiny masks (noise)
+  max_area_px: 3000 # [VALIDATED] reject large masks (debris)
+  match_dist_px: 50 # max px distance: detection centroid ↔ mask centroid
+
+# ─────────────────────────────────────────────
+# TRACKING  [VALIDATED]
+# ─────────────────────────────────────────────
+tracking:
+  min_frames: 15 # [VALIDATED] discard short tracks
+  max_speed_px_frame: 30.0 # [VALIDATED] outlier velocity (px/frame)
+  min_trajectory_px: 50.0 # [VALIDATED] minimum net displacement
+  roi_x_min_ratio: 0.2 # inner analysis ROI (fraction of frame)
+  roi_x_max_ratio: 0.8
+  roi_y_min_ratio: 0.2
+  roi_y_max_ratio: 0.8
+  zscore_threshold: 3.0 # feature outlier rejection
+
+# ─────────────────────────────────────────────
+# SCORING  (WHO criteria weights)
+# ─────────────────────────────────────────────
+scoring:
+  motion_weight: 0.5 # must sum to 1.0 with morph_weight
+  morph_weight: 0.5
+  top_n_candidates: 5
+  morph_top_n: 5 # top N morphology features (RF importance)
+  motion_features: # [VALIDATED] feature set
+    - "mean_speed"
+    - "straightness"
+    - "VCL"
+    - "VSL"
+    - "LIN"
+
+# ─────────────────────────────────────────────
+# PREDICTION  [VALIDATED]
+# ─────────────────────────────────────────────
+prediction:
+  lstm_model_path: "models/motion_lstm.h5"
+  xy_scaler_path: "models/xy_scaler.save"
+  sequence_length: 10 # [VALIDATED] LSTM input window
+  predict_after: 5 # [VALIDATED] frames per prediction step
+  max_predict_sec: 15.0 # maximum prediction horizon (seconds)
+  time_scale: 1.666 # [VALIDATED] real-sec → processed-video-sec
+  kalman_process_noise: 0.01
+  kalman_measurement_noise: 1.0
+  validation_box_px: 40 # contrast-check ROI size
+  contrast_threshold: 8.0 # grayscale std → sperm detected
+
+# ─────────────────────────────────────────────
+# XY ROBOTIC STAGE
+# ─────────────────────────────────────────────
+stage:
+  port: "/dev/ttyUSB0"
+  baud_rate: 115200
+  timeout_s: 0.1
+
+  # !! CALIBRATION !! — measure with stage micrometer per objective !!
+  mm_per_pixel_x: 0.001 # mm per pixel (horizontal)
+  mm_per_pixel_y: 0.001 # mm per pixel (vertical)
+
+  # Machine travel limits (from C-Beam datasheet)
+  max_travel_x_mm: 50.0 # mm
+  max_travel_y_mm: 50.0 # mm
+
+  # Motion profile
+  max_speed_mm_s: 10.0 # mm/s
+  acceleration_mm_s2: 50.0 # mm/s²
+
+  # Command timing
+  poll_interval_ms: 16 # ms  (~62.5 Hz command loop)
+  ack_timeout_ms: 200 # ms  wait for STM32 ACK
+
+  home_on_startup: true # run homing sequence at boot
+
+# ─────────────────────────────────────────────
+# LASER / MICROMANIPULATION TOOL
+# ─────────────────────────────────────────────
+laser:
+  port: "/dev/ttyUSB1"
+  baud_rate: 115200
+  pulse_duration_ms: 50 # ms  laser on-time per trigger
+  warmup_ms: 500 # ms  warm-up before first fire
+  enabled: true
+
+# ─────────────────────────────────────────────
+# DATABASE
+# ─────────────────────────────────────────────
+database:
+  path: "data/ivf_sessions.db"
+  echo_sql: false # set true for SQL debugging
+  wal_mode: true # Write-Ahead Logging (required for concurrent threads)
+  busy_timeout_ms: 5000
+
+# ─────────────────────────────────────────────
+# QUEUES  (from architecture diagram)
+# ─────────────────────────────────────────────
+queues:
+  frame_queue_size: 2 # Camera → AI  (small = backpressure = no frame lag)
+  result_queue_size: 2 # AI → GUI
+  command_queue_size: 5 # AI → Stage
+  db_queue_size: 100 # AI → DB     (large = absorb burst writes)
+
+# ─────────────────────────────────────────────
+# THREADS
+# ─────────────────────────────────────────────
+threads:
+  camera_thread_priority: 90 # POSIX RT priority (requires root on Jetson)
+  ai_thread_priority: 80
+  stage_thread_priority: 70
+  gui_refresh_rate_hz: 60
+  watchdog_timeout_s: 5.0
+
+# ─────────────────────────────────────────────
+# PERFORMANCE TARGETS
+# ─────────────────────────────────────────────
+performance:
+  detection_latency_ms: 15.0
+  tracking_latency_ms: 5.0
+  prediction_latency_ms: 1.0
+  total_pipeline_ms: 25.0
+  target_fps: 40
+
+# ─────────────────────────────────────────────
+# SESSION
+# ─────────────────────────────────────────────
+session:
+  output_dir: "output"
+  save_overlay_video: true
+  save_validation_frame: true
+  save_coordinates_json: true
+  operator_id: "" # filled in by GUI at session start
+  clinic_id: ""
+
+# ─────────────────────────────────────────────
+# GLOBAL FLAGS
+# ─────────────────────────────────────────────
+debug_mode: false # verbose logging + extra overlays
+dry_run: false # disable hardware (stage + laser) for safe testing

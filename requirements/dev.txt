@@ -1,0 +1,13 @@
+-r base.txt   # dev always includes base
+pytest==8.2.*
+pytest-cov==5.0.*          # coverage reports
+pytest-mock==3.14.*        # mock hardware during unit tests
+pytest-timeout==2.3.*      # catch hung threads in CI
+mypy==1.10.*
+types-PyYAML
+types-Pillow
+ruff==0.4.*                # replaces flake8 + isort + pyupgrade
+black==24.4.*              # deterministic formatting
+pre-commit==3.7.*          # enforces ruff + black before every commit
+onnx
+onnxruntime
