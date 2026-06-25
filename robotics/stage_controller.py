@@ -47,18 +47,64 @@ TWO-PHASE ACKNOWLEDGEMENT:
   If the STM32 sends ERROR instead of OK, StageACKTimeoutError is raised
   (protocol violation — the STM32 rejected a bounds-valid command).
 
+LOCKING STRATEGY (FIXED — see "RESPONSIVENESS FIX" below):
+  Two separate locks are used, with two separate responsibilities:
+
+    _protocol_lock:
+        Serialises the UART command/response protocol for move_to() and
+        home(). Only one motion command may be "in flight" on the wire
+        at a time — this is the same guarantee the old single `_lock`
+        provided for UART exchanges. Held for the FULL duration of a
+        move (which may legitimately take seconds, bounded by
+        _reached_timeout_s).
+
+    _state_lock:
+        A short-lived lock protecting ONLY the small, frequently-read
+        `_position` and `_connected` fields. Acquired for a few
+        microseconds at a time — never held across any UART I/O.
+
+  RESPONSIVENESS FIX:
+    Previously, a single `_lock` was held across the ENTIRE multi-second
+    UART round trip inside move_to()/home() (cmd_move/cmd_home → OK →
+    REACHED), AND the same `_lock` guarded the read-only `position`
+    property. This meant any other thread (GUI status bar, watchdog,
+    ControlPanel) calling `.position` while a move was in progress would
+    block for up to `_reached_timeout_s` — i.e. the GUI could visibly
+    freeze for several seconds during every stage move. This is a real
+    responsiveness defect, not a theoretical one, given
+    `_reached_timeout_s` is derived from full-diagonal worst-case travel
+    time × 2 safety margin.
+
+    Fix: `position` and `is_connected` now use the fast `_state_lock`
+    only, so they never block behind an in-flight UART exchange.
+    `move_to()`/`home()` continue to serialise the wire protocol via
+    `_protocol_lock`, and update `_position` through brief `_state_lock`
+    acquisitions only at the moment of writing the new value — never
+    while waiting on the UART.
+
+    `emergency_stop()` remains completely lock-free (per its documented
+    best-effort, must-never-block, must-never-raise contract) and is
+    therefore unaffected by either lock — it can always reach the wire
+    immediately regardless of what move_to()/home() are doing.
+
+  No public API, exception type, or event payload changed.
+
 EMERGENCY STOP CONTRACT:
   emergency_stop() is BEST-EFFORT and MUST NEVER RAISE.
   It is called by the watchdog from a different thread, possibly while
-  the stage lock is held by a concurrent move_to().  The lock is NOT
-  acquired in emergency_stop() — STOP must reach the wire immediately
-  even if another thread is mid-protocol.
+  the stage protocol lock is held by a concurrent move_to().  Neither
+  lock is acquired in emergency_stop() — STOP must reach the wire
+  immediately even if another thread is mid-protocol.  The UART driver's
+  own internal lock ensures the STOP bytes reach the wire without racing
+  with an in-flight MOVE write.
 
 THREAD SAFETY:
-  _lock (threading.Lock) protects _position, _connected, and any
-  multi-step UART exchange in move_to() and home().
-  emergency_stop() deliberately bypasses _lock — see contract above.
-  position (read-only property) acquires _lock for a safe snapshot.
+  _protocol_lock serialises move_to()/home() UART exchanges.
+  _state_lock protects _position and _connected for fast, non-blocking
+  reads/writes — never held during UART I/O.
+  emergency_stop() deliberately bypasses both locks — see contract above.
+  position (read-only property) acquires only _state_lock for a quick
+  snapshot.
 
 EVENTS PUBLISHED (all defined in event_types.py):
   STAGE_MOVE_STARTED     — payload: x_mm, y_mm, from_x, from_y
@@ -136,7 +182,14 @@ class StageController(AbstractStage):
         super().__init__(config=config, logger=logger)
         self._uart      = uart
         self._bus       = event_bus
-        self._lock      = threading.Lock()
+
+        # FIX: split into two locks with distinct responsibilities.
+        # _protocol_lock serialises the UART command/response exchange
+        # for move_to()/home() — may legitimately be held for seconds.
+        # _state_lock protects only _position/_connected for fast,
+        # non-blocking reads — NEVER held during UART I/O.
+        self._protocol_lock = threading.Lock()
+        self._state_lock    = threading.Lock()
 
         # Derived timeouts — computed once from config
         self._ack_timeout_s: float = config.ack_timeout_ms / 1000.0
@@ -160,8 +213,11 @@ class StageController(AbstractStage):
             StageNotConnectedError: UART port cannot be opened.
             StageHomingError:       Homing failed (if home_on_startup=True).
         """
-        with self._lock:
-            if self._connected:
+        # Serialise with any in-flight move/home protocol exchange.
+        with self._protocol_lock:
+            with self._state_lock:
+                already_connected = self._connected
+            if already_connected:
                 return   # idempotent
 
             try:
@@ -175,7 +231,8 @@ class StageController(AbstractStage):
                     cause=exc,
                 ) from exc
 
-            self._connected = True
+            with self._state_lock:
+                self._connected = True
 
         if self._log:
             self._log.info(
@@ -188,14 +245,17 @@ class StageController(AbstractStage):
 
     def disconnect(self) -> None:
         """Close the UART port.  Idempotent.  Never raises."""
-        with self._lock:
-            if not self._connected:
+        with self._protocol_lock:
+            with self._state_lock:
+                connected = self._connected
+            if not connected:
                 return
             try:
                 self._uart.disconnect()
             except Exception:
                 pass   # best-effort
-            self._connected = False
+            with self._state_lock:
+                self._connected = False
 
         if self._log:
             self._log.info("StageController disconnected")
@@ -219,12 +279,12 @@ class StageController(AbstractStage):
                                     or STM32 returned ERROR, or REACHED not
                                     received within the derived travel timeout.
         """
-        with self._lock:
+        with self._state_lock:
             self._require_connected("move_to")
             self._check_bounds(x_mm, y_mm)
-
             from_x, from_y = self._position
-            t_start = time.monotonic()
+
+        t_start = time.monotonic()
 
         self._publish(
             "STAGE_MOVE_STARTED",
@@ -238,7 +298,11 @@ class StageController(AbstractStage):
             )
 
         try:
-            with self._lock:
+            # FIX: _protocol_lock (not _state_lock) is held across the
+            # entire UART exchange — this may legitimately take seconds.
+            # Readers of `.position`/`.is_connected` use _state_lock and
+            # are never blocked behind this.
+            with self._protocol_lock:
                 # ── Phase 1: Send MOVE, wait for OK ───────────────────────
                 self._uart.cmd_move(x_mm, y_mm)
                 self._expect_ok(command=f"MOVE {x_mm:.3f} {y_mm:.3f}")
@@ -246,8 +310,9 @@ class StageController(AbstractStage):
                 # ── Phase 2: Wait for REACHED ──────────────────────────────
                 self._expect_reached(command="MOVE")
 
-                # ── Update position on success ─────────────────────────────
-                self._position = (x_mm, y_mm)
+                # ── Update position on success (brief _state_lock only) ────
+                with self._state_lock:
+                    self._position = (x_mm, y_mm)
 
         except (StageACKTimeoutError, StageOutOfBoundsError, StageNotConnectedError):
             duration_ms = (time.monotonic() - t_start) * 1000.0
@@ -293,14 +358,17 @@ class StageController(AbstractStage):
             StageHomingError:       OK not received, STM32 returned ERROR,
                                     or REACHED not received within timeout.
         """
-        with self._lock:
+        with self._state_lock:
             self._require_connected("home")
 
         if self._log:
             self._log.info("Stage homing started")
 
         try:
-            with self._lock:
+            # FIX: _protocol_lock serialises this UART exchange with any
+            # concurrent move_to() call. `.position`/`.is_connected`
+            # readers are unaffected — they use _state_lock only.
+            with self._protocol_lock:
                 self._uart.cmd_home()
 
                 # Phase 1: OK
@@ -334,7 +402,8 @@ class StageController(AbstractStage):
                         device=self._config.port,
                     )
 
-                self._position = (0.0, 0.0)
+                with self._state_lock:
+                    self._position = (0.0, 0.0)
 
         except StageHomingError:
             raise
@@ -353,10 +422,12 @@ class StageController(AbstractStage):
     def emergency_stop(self) -> None:
         """Send STOP immediately.  Best-effort — NEVER raises.
 
-        Deliberately does NOT acquire _lock.  This method is called by the
-        watchdog from an arbitrary thread, possibly while move_to() is
-        blocking on a read_line() inside the lock.  Acquiring the lock here
-        would deadlock.  The UART driver's own internal lock ensures the
+        Deliberately does NOT acquire either lock.  This method is called
+        by the watchdog from an arbitrary thread, possibly while move_to()
+        or home() is blocking on a read_line() inside _protocol_lock.
+        Acquiring a lock here would either deadlock or delay STOP until
+        the in-flight protocol exchange finishes — unacceptable for an
+        emergency stop. The UART driver's own internal lock ensures the
         STOP bytes reach the wire without racing with an in-flight MOVE.
         """
         try:
@@ -377,19 +448,26 @@ class StageController(AbstractStage):
 
     @property
     def position(self) -> Tuple[float, float]:
-        """Last known stage position (x_mm, y_mm). Thread-safe read."""
-        with self._lock:
+        """Last known stage position (x_mm, y_mm). Thread-safe, non-blocking
+        read — uses _state_lock only, so it never waits behind an
+        in-flight move_to()/home() UART exchange held under
+        _protocol_lock."""
+        with self._state_lock:
             return self._position
 
     @property
     def is_connected(self) -> bool:
-        with self._lock:
+        """Thread-safe, non-blocking read — uses _state_lock only."""
+        with self._state_lock:
             return self._connected
 
     # ── Internal helpers ──────────────────────────────────────────────────
 
     def _require_connected(self, operation: str) -> None:
-        """Raise StageNotConnectedError if not connected.  Call under lock."""
+        """Raise StageNotConnectedError if not connected.
+
+        Call while holding _state_lock (cheap field read).
+        """
         if not self._connected:
             raise StageNotConnectedError(
                 f"StageController.{operation}() called before connect()",
@@ -397,7 +475,10 @@ class StageController(AbstractStage):
             )
 
     def _check_bounds(self, x_mm: float, y_mm: float) -> None:
-        """Raise StageOutOfBoundsError if outside travel envelope.  Call under lock."""
+        """Raise StageOutOfBoundsError if outside travel envelope.
+
+        Call while holding _state_lock (cheap check, no I/O).
+        """
         if not self.is_within_bounds(x_mm, y_mm):
             raise StageOutOfBoundsError(
                 f"Position ({x_mm:.3f}, {y_mm:.3f}) mm exceeds stage travel limits",
@@ -411,7 +492,7 @@ class StageController(AbstractStage):
     def _expect_ok(self, command: str) -> None:
         """Read one line and verify it is 'OK'.  Raise on timeout or ERROR.
 
-        Must be called while _lock is held (inside move_to / home).
+        Must be called while _protocol_lock is held (inside move_to / home).
 
         Args:
             command: Human-readable command name for error messages.
@@ -442,7 +523,7 @@ class StageController(AbstractStage):
         The STM32 may emit unsolicited POS {x} {y} lines during motion.
         This method discards them and keeps reading until REACHED or timeout.
 
-        Must be called while _lock is held (inside move_to / home).
+        Must be called while _protocol_lock is held (inside move_to / home).
 
         Args:
             command: Human-readable command name for error messages.
@@ -498,10 +579,10 @@ class StageController(AbstractStage):
             pass
 
     def __repr__(self) -> str:
-        x, y = self._position
+        x, y = self.position
         return (
             f"StageController("
-            f"connected={self._connected}, "
+            f"connected={self.is_connected}, "
             f"position=({x:.3f}, {y:.3f}) mm, "
             f"port={self._config.port!r})"
         )

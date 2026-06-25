@@ -62,6 +62,7 @@ DEPENDENCIES (injected)
 from __future__ import annotations
 
 import time
+import tkinter as tk
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -179,7 +180,6 @@ class LiveFeedView:
         canvas_frame.columnconfigure(0, weight=1)
 
         # Use tkinter Canvas directly — CTk has no Canvas equivalent
-        import tkinter as tk
         self._canvas = tk.Canvas(
             canvas_frame,
             bg=_CLR_CANVAS_BG,

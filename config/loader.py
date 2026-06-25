@@ -32,7 +32,7 @@ from typing import Any, Dict, Optional
 import yaml
 from pydantic import ValidationError
 
-from config.schema import AppSettings
+from ivf_system.config.schema import AppSettings
 
 
 # ─────────────────────────────────────────────

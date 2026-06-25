@@ -49,6 +49,31 @@ STATE-MACHINE-AWARE BUTTON ENABLING
   SessionManager call in try/except SessionError and surfaces the message
   to the operator without crashing.
 
+BUTTON COLOR RESTORATION (FIX)
+-------------------------------
+  Previous implementation restored enabled-state button color by reading
+  the private/internal `btn._fg_color` attribute. After the FIRST
+  disable/enable cycle, `_fg_color` itself had already been overwritten to
+  the disabled grey by a prior `.configure(fg_color=_BTN_DISABLED[0])`
+  call, so every subsequent "enable" restored grey instead of the button's
+  real color — buttons stayed permanently grey-tinted.
+
+  FIX: each button's true enabled color is captured exactly ONCE, at
+  construction time, into `self._btn_original_colors`. `_set_btn()` now
+  restores from that dict instead of ever reading `btn._fg_color`.
+
+GEOMETRY MANAGER FIX
+---------------------
+  Previous implementation built `_post_notes_frame` for use with pack(),
+  but the parent (`form`, built with grid()) cannot host both geometry
+  managers without Tkinter eventually raising:
+      TclError: cannot use geometry manager pack inside .! ...
+      which already has slaves managed by grid
+
+  FIX: `_post_notes_frame` is now placed with `grid()` exactly once at
+  construction time (in the same `form` grid), starts hidden via
+  `grid_remove()`, and is shown/hidden via `grid()` / `grid_remove()` only.
+
 THREADING CONTRACT
 ------------------
   All widget interactions originate from the Tk main thread (button clicks,
@@ -68,7 +93,7 @@ DEPENDENCIES (injected)
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 import customtkinter as ctk
 
@@ -130,6 +155,10 @@ class SessionView:
 
         # Track last-known session state to drive button enable/disable
         self._current_state = SessionState.IDLE
+
+        # FIX #1: original (enabled-state) fg_color per button, captured
+        # exactly once at construction time. Never read from btn._fg_color.
+        self._btn_original_colors: Dict[ctk.CTkButton, Any] = {}
 
         # Build widget tree
         self._build(parent)
@@ -238,8 +267,41 @@ class SessionView:
         )
         self._text_pre_notes.grid(row=3, column=1, sticky="ew", pady=4)
 
-        # Post-session notes (shown only at completion time)
+        # ── FIX #2: Post-session notes (shown only at completion time) ─────
+        # Placed in the SAME grid as the rest of `form`, at row=4.
+        # Built with grid() exactly once here; never pack()'d. Starts
+        # hidden via grid_remove() and is toggled with grid()/grid_remove()
+        # only — never mixed with pack() on this frame or its parent.
+        ctk.CTkLabel(
+            form,
+            text="Post-session Notes",
+            font=ctk.CTkFont(size=11),
+            text_color=_CLR_TEXT_DIM,
+            anchor="nw",
+        ).grid(row=4, column=0, sticky="nw", padx=(0, 8), pady=(4, 0))
+
+        self._text_post_notes = ctk.CTkTextbox(
+            form,
+            height=60,
+            fg_color=_CLR_INPUT_BG,
+            border_color=_CLR_INPUT_BORDER,
+            text_color=_CLR_TEXT,
+            font=ctk.CTkFont(size=11),
+        )
+
+        # We group the label + textbox into a single logical unit so both
+        # can be shown/hidden together. Re-grid the label into a frame so
+        # `grid_remove()` on one call hides the whole post-notes block.
         self._post_notes_frame = ctk.CTkFrame(form, fg_color="transparent")
+        self._post_notes_frame.columnconfigure(1, weight=1)
+
+        # Move the label we just created into the frame instead of leaving
+        # it directly in `form` — keeps a single show/hide unit.
+        # (Re-parent by destroying the standalone label and recreating
+        # inside the frame, since CTkLabel doesn't support re-parenting.)
+        for child in form.grid_slaves(row=4, column=0):
+            child.destroy()
+
         ctk.CTkLabel(
             self._post_notes_frame,
             text="Post-session Notes",
@@ -247,18 +309,14 @@ class SessionView:
             text_color=_CLR_TEXT_DIM,
             anchor="nw",
         ).grid(row=0, column=0, sticky="nw", padx=(0, 8), pady=(4, 0))
-        self._text_post_notes = ctk.CTkTextbox(
-            self._post_notes_frame,
-            height=60,
-            fg_color=_CLR_INPUT_BG,
-            border_color=_CLR_INPUT_BORDER,
-            text_color=_CLR_TEXT,
-            font=ctk.CTkFont(size=11),
-        )
+
         self._text_post_notes.grid(row=0, column=1, sticky="ew", pady=4)
-        self._post_notes_frame.columnconfigure(1, weight=1)
-        # Hidden by default; shown when state transitions to ACTIVE
-        # (operator might want to add notes mid-session before completing)
+
+        self._post_notes_frame.grid(
+            row=4, column=0, columnspan=2, sticky="ew", pady=0
+        )
+        # Hidden by default — shown only once a session is ACTIVE.
+        self._post_notes_frame.grid_remove()
 
     def _build_lifecycle_buttons(self, parent: Any) -> None:
         """Session lifecycle control buttons."""
@@ -319,6 +377,16 @@ class SessionView:
             **btn_cfg,
         )
         self._btn_cancel.grid(row=0, column=4, padx=3, pady=4, sticky="ew")
+
+        # FIX #1: capture each button's true enabled fg_color exactly once,
+        # right after construction, before any disable/enable cycle can
+        # ever touch it. _set_btn() will restore from this dict — never
+        # from btn._fg_color.
+        self._btn_original_colors[self._btn_start]    = _BTN_START[0]
+        self._btn_original_colors[self._btn_pause]    = _BTN_PAUSE[0]
+        self._btn_original_colors[self._btn_resume]   = _BTN_RESUME[0]
+        self._btn_original_colors[self._btn_complete] = _BTN_COMPLETE[0]
+        self._btn_original_colors[self._btn_cancel]   = _BTN_CANCEL[0]
 
     def _build_error_display(self, parent: Any) -> None:
         """Small error/feedback label shown when a lifecycle call fails."""
@@ -484,11 +552,8 @@ class SessionView:
         self._clear_feedback()
         # Lock intake form fields — session is underway
         self._set_form_editable(False)
-        # Show post-notes field
-        self._post_notes_frame.pack(
-            fill="x", in_=self._entry_clinic_id.master,
-            after=self._text_pre_notes,
-        )
+        # FIX #2: show post-notes block via grid() only (no pack()).
+        self._post_notes_frame.grid()
 
     def on_session_paused(self, data: dict) -> None:
         """React to SESSION_PAUSED event."""
@@ -627,11 +692,17 @@ class SessionView:
         # Form fields editable only when IDLE (before session starts)
         self._set_form_editable(idle)
 
-    @staticmethod
-    def _set_btn(btn: ctk.CTkButton, *, enabled: bool) -> None:
-        """Enable or disable a button with visual state change."""
+    def _set_btn(self, btn: ctk.CTkButton, *, enabled: bool) -> None:
+        """Enable or disable a button with visual state change.
+
+        FIX #1: restores the button's TRUE original enabled color from
+        `self._btn_original_colors` (captured once at construction time).
+        Never reads `btn._fg_color`, which becomes unreliable after the
+        first disable (it would already hold the disabled grey).
+        """
         if enabled:
-            btn.configure(state="normal", fg_color=btn._fg_color)  # type: ignore[attr-defined]
+            original_color = self._btn_original_colors.get(btn)
+            btn.configure(state="normal", fg_color=original_color)
         else:
             btn.configure(state="disabled", fg_color=_BTN_DISABLED[0])
 
@@ -675,6 +746,9 @@ class SessionView:
         self._text_pre_notes.delete("1.0", "end")
 
         self._text_post_notes.delete("1.0", "end")
+
+        # FIX #2: hide post-notes block via grid_remove() only.
+        self._post_notes_frame.grid_remove()
 
         self._apply_state(SessionState.IDLE)
 
