@@ -12,6 +12,18 @@ FIX (Phase 12 review):
   3. Re-raise DatabaseError from _handle_selection/_handle_log/_handle_session
      only when running in the drain loop, not when called from event callbacks
      (callbacks must never raise — they run on the publisher's thread).
+
+FIX (pre-Phase 16 audit):
+  4. _handle_session: after save_session() succeeds, persist each
+     SpermSelectionRecord from session_data.selections into the
+     selected_sperms table via save_selection(). Previously the
+     selected_sperms table was never populated — _handle_selection()
+     existed but nothing enqueued {"type": "selection"} items.
+     Selections are written within the same _handle_session() call so
+     they share the same transactional ordering as their parent session.
+     A DatabaseError on any individual selection is caught and logged
+     (best-effort) to avoid losing the entire session row if one record
+     is malformed.
 """
 
 from __future__ import annotations
@@ -233,3 +245,23 @@ class DatabaseThread(BaseThread):
             return
 
         self._db.save_session(session_data)
+
+        # Persist each individual selection into the selected_sperms table.
+        # save_session() only writes the sessions row; the selected_sperms
+        # table must be populated separately via save_selection().
+        # Best-effort: a bad record logs and continues — the session row is
+        # already committed and must not be rolled back for a single bad record.
+        session_uuid = session_data.session_id
+        for record in session_data.selections:
+            try:
+                self._db.save_selection(session_uuid, record)
+            except DatabaseError as exc:
+                if self._log:
+                    self._log.error(
+                        "DatabaseThread: failed to persist selection record",
+                        extra={
+                            "session_uuid": session_uuid,
+                            "track_id":     getattr(record, "track_id", None),
+                            "error":        str(exc),
+                        },
+                    )

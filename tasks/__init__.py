@@ -78,9 +78,11 @@ Each thread owns exactly one task instance.
 from ivf_system.tasks.base_task import AbstractTask
 from ivf_system.tasks.pipeline_task import RunAIPipelineTask
 
+from .base_task import BaseTask, AbstractTask
+from .pipeline_task import RunAIPipelineTask
+
 __all__ = [
-    # ABC — subclass to build any new task
+    "BaseTask",
     "AbstractTask",
-    # Concrete tasks
     "RunAIPipelineTask",
 ]

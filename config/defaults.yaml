@@ -33,7 +33,7 @@ camera:
   flip_method: 0 # 0=none, 2=rotate-180 (common for upright microscopes)
 
   # Source routing (set the one that matches your 'source' above)
-  file_path: "13.mp4" # used when source=file
+  file_path: "13.mp4"
   rtsp_url: "" # used when source=rtsp  e.g. rtsp://192.168.1.10/stream
   usb_index: 0 # used when source=usb   (V4L2 device index)
 
